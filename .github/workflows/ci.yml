@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows:
+    name: Windows Build & Verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run Windows verification suite
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File windows\tests\verify.ps1
+
+  macos:
+    name: macOS Build & Verify
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n macos/scripts/build.sh
+          bash -n macos/scripts/launch-t3code.sh
+          bash -n macos/scripts/install-macos.sh
+          bash -n macos/tests/verify.sh
+
+      - name: Build and run macOS verification suite
+        run: bash macos/tests/verify.sh

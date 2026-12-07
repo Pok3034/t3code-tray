@@ -1,0 +1,13 @@
+* text=auto
+
+# Keep Unix scripts, Swift sources, workflows and docs strictly LF
+*.sh text eol=lf
+*.swift text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+LICENSE text eol=lf
+
+# Windows sources and PowerShell scripts
+*.cs text eol=crlf
+*.ps1 text eol=crlf

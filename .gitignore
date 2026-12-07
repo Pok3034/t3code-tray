@@ -1,0 +1,18 @@
+# Build artifacts
+dist/
+*.exe
+*.app/
+*.pdb
+*.log
+
+# Local IDE / OS files
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local private AI agent rules & project memory (kept locally, not published)
+.agents/
+AGENTS.md
+CLAUDE.md
+PROJECT_MEMORY.md
+SOUL.md
