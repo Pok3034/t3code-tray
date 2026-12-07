@@ -18,6 +18,16 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File windows\tests\verify.ps1
 
+      - name: Test Windows one-line installer offline install and uninstall
+        shell: powershell
+        run: |
+          $tmpDir = Join-Path $env:TEMP "t3code_tray_ci_install"
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -SourceDir . -InstallDir $tmpDir -NoAutoStart -NoBindShortcut -NoLaunch
+          if (-not (Test-Path (Join-Path $tmpDir "T3CodeTray.exe"))) { throw "Missing installed T3CodeTray.exe" }
+          if (-not (Test-Path (Join-Path $tmpDir "uninstall.ps1"))) { throw "Missing uninstall.ps1" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -InstallDir $tmpDir -Uninstall
+          if (Test-Path (Join-Path $tmpDir "T3CodeTray.exe")) { throw "Uninstall did not remove T3CodeTray.exe" }
+
   macos:
     name: macOS Build & Verify
     runs-on: macos-latest
@@ -27,6 +37,7 @@ jobs:
 
       - name: Check shell script syntax
         run: |
+          bash -n install.sh
           bash -n macos/scripts/build.sh
           bash -n macos/scripts/launch-t3code.sh
           bash -n macos/scripts/install-macos.sh
@@ -34,3 +45,10 @@ jobs:
 
       - name: Build and run macOS verification suite
         run: bash macos/tests/verify.sh
+
+      - name: Test macOS one-line installer offline install and uninstall
+        run: |
+          bash install.sh --source-dir . --user --no-autostart --no-bind-t3 --no-launch
+          test -x "$HOME/Applications/T3CodeTray.app/Contents/MacOS/T3CodeTray"
+          bash install.sh --uninstall
+          test ! -e "$HOME/Applications/T3CodeTray.app"

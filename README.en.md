@@ -35,29 +35,36 @@ The T3 Code desktop app currently ships without a native tray or menu bar icon:
 | **Start at Login** | 3-state Registry Run key (`Disabled` / `TrayOnly` / `TrayAndT3Code`) | 3-state `LaunchAgents` plist (`disabled` / `trayOnly` / `trayAndT3Code`) |
 | **Safety** | Single-instance Mutex, auto-unhide on tray exit, `http/https` URL allowlist | `flock` single-instance lock, auto-unhide on exit, `http/https` URL allowlist |
 
-## Quick Start
+## One-Line Install (No Git or SDK Required)
 
-### Windows (No external SDK required)
+### Windows (PowerShell)
 
 ```powershell
-# 1. Build and run all unit, counterexample & shortcut-binding checks
-powershell -ExecutionPolicy Bypass -File windows\tests\verify.ps1
-
-# 2. Bind T3 Code shortcuts and enable auto-start at login
-powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -EnableAutoStartT3
-
-# 3. Launch tray and T3 Code
-powershell -ExecutionPolicy Bypass -File windows\scripts\launch-t3code.ps1
+irm https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.ps1 | iex
 ```
 
-### macOS (Requires Xcode Command Line Tools)
+### macOS (Terminal)
 
 ```bash
-# 1. Build and run all Swift unit, counterexample & single-instance checks
-bash macos/tests/verify.sh
+curl -fsSL https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.sh | bash
+```
 
-# 2. Install to /Applications/T3CodeTray.app with login auto-start & WatchPaths binding
-bash macos/scripts/install-macos.sh --autostart-t3 --bind-t3
+> On macOS, if `swiftc` is missing, run `xcode-select --install` first.
+
+## Build & Verify from Source
+
+### Windows
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\tests\verify.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+### macOS
+
+```bash
+bash macos/tests/verify.sh
+bash install.sh
 ```
 
 - **Left-click** menu bar icon: open or reopen T3 Code immediately.
@@ -67,12 +74,11 @@ bash macos/scripts/install-macos.sh --autostart-t3 --bind-t3
 
 - **Windows**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -Restore
-  powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -DisableAutoStart
+  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\T3CodeTray\uninstall.ps1"
   ```
 - **macOS**:
   ```bash
-  bash macos/scripts/install-macos.sh --uninstall
+  curl -fsSL https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.sh | bash -s -- --uninstall
   ```
 
 ## License

@@ -2,6 +2,7 @@
     [switch]$Restore,
     [switch]$EnableAutoStartT3,
     [switch]$DisableAutoStart,
+    [string]$TrayExePath,
     [string[]]$ShortcutPaths,
     [string]$BackupPath
 )
@@ -10,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $windowsDir = Split-Path -Parent $scriptDir
-$trayExe = Join-Path $windowsDir "dist\T3CodeTray.exe"
+$trayExe = if (-not [string]::IsNullOrWhiteSpace($TrayExePath)) { $TrayExePath } else { Join-Path $windowsDir "dist\T3CodeTray.exe" }
 $buildScript = Join-Path $scriptDir "build.ps1"
 $startupRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $startupValueName = "T3CodeTray"
@@ -113,6 +114,9 @@ if ($Restore) {
 }
 
 if (-not (Test-Path $trayExe)) {
+    if (-not [string]::IsNullOrWhiteSpace($TrayExePath)) {
+        throw "指定的 T3CodeTray.exe 不存在：$trayExe"
+    }
     Write-Host "[T3CodeTray] 未找到已编译程序，正在自动编译..."
     & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $trayExe)) {

@@ -57,7 +57,29 @@ t3code-tray/
 └── LICENSE
 ```
 
-## 快速开始
+## 一键部署（推荐，无需下载仓库或安装 Git）
+
+### Windows（PowerShell）
+
+```powershell
+irm https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.ps1 | iex
+```
+
+自动完成：零依赖本地编译 → 安装至 `%LOCALAPPDATA%\T3CodeTray` → 绑定桌面/开始菜单/任务栏 T3 Code 快捷方式 → 开启开机自启 T3 Code（含托盘）→ 立即启动。
+
+### macOS（终端 Terminal）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.sh | bash
+```
+
+自动完成：原生 `swiftc` 编译 → 安装至 `/Applications/T3CodeTray.app` → 开启开机自启 T3 Code（含菜单栏）→ 启用 `launchd` `WatchPaths`（打开 T3 Code 自动启动菜单栏）→ 立即启动。
+
+> 若 macOS 未安装编译工具提示缺少 `swiftc`，先运行一次 `xcode-select --install` 再执行上述命令即可。
+
+---
+
+## 本地源码运行（开发者）
 
 ### Windows（无需安装任何 SDK）
 
@@ -67,11 +89,8 @@ t3code-tray/
 # 1. 编译并运行全套单元测试、反例校验与快捷方式绑定演练
 powershell -ExecutionPolicy Bypass -File windows\tests\verify.ps1
 
-# 2. 绑定桌面/开始菜单/任务栏的 T3 Code 快捷方式，并开启“开机自动启动 T3 Code（含托盘）”
-powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -EnableAutoStartT3
-
-# 3. 启动（之后直接点桌面 T3 Code 快捷方式即可无黑框自动同启托盘）
-powershell -ExecutionPolicy Bypass -File windows\scripts\launch-t3code.ps1
+# 2. 一键本地部署（不联网）
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 更多说明见 [windows/README.md](./windows/README.md)。
@@ -82,8 +101,8 @@ powershell -ExecutionPolicy Bypass -File windows\scripts\launch-t3code.ps1
 # 1. 编译并运行全套单元测试、反例校验与单实例冒烟测试
 bash macos/tests/verify.sh
 
-# 2. 安装到 /Applications/T3CodeTray.app，开启开机自启与“打开 T3 Code 自动启动菜单栏”
-bash macos/scripts/install-macos.sh --autostart-t3 --bind-t3
+# 2. 一键本地部署（不联网）
+bash install.sh
 ```
 
 - **左键单击**菜单栏 T3 图标：直接打开或唤起 T3 Code（含红点关窗后重新拉出窗口）。
@@ -91,16 +110,15 @@ bash macos/scripts/install-macos.sh --autostart-t3 --bind-t3
 
 更多说明见 [macos/README.md](./macos/README.md)。
 
-## 卸载与还原
+## 一键卸载与还原
 
 - **Windows**：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -Restore
-  powershell -ExecutionPolicy Bypass -File windows\scripts\bind-shortcut.ps1 -DisableAutoStart
+  powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\T3CodeTray\uninstall.ps1"
   ```
 - **macOS**：
   ```bash
-  bash macos/scripts/install-macos.sh --uninstall
+  curl -fsSL https://raw.githubusercontent.com/Pok3034/t3code-tray/main/install.sh | bash -s -- --uninstall
   ```
 
 ## 常见问题

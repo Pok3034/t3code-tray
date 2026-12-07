@@ -2,6 +2,13 @@
 
 All notable changes to **T3CodeTray** are documented in this file.
 
+## [0.4.1] - 2026-12-07
+
+### Added
+- **Cross-platform one-line deployment scripts**:
+  - `install.ps1` for Windows (`irm .../install.ps1 | iex`): compiles locally with zero dependencies, installs to `%LOCALAPPDATA%\T3CodeTray`, generates `uninstall.ps1`, binds shortcuts, configures login auto-start, and launches immediately.
+  - `install.sh` for macOS (`curl -fsSL .../install.sh | bash`): downloads, compiles via `swiftc`, installs to `/Applications/T3CodeTray.app`, enables login auto-start and `WatchPaths` binding, and supports `--uninstall`.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

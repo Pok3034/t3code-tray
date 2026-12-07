@@ -7,6 +7,7 @@ BUILD_APP="$MACOS_DIR/dist/T3CodeTray.app"
 INSTALL_DIR="/Applications"
 AUTOSTART_MODE=""
 BIND_T3=true
+DO_LAUNCH=true
 DO_UNINSTALL=false
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.t3codetray.agent.plist"
@@ -35,11 +36,14 @@ for arg in "$@"; do
     --no-bind-t3)
       BIND_T3=false
       ;;
+    --no-launch)
+      DO_LAUNCH=false
+      ;;
     --uninstall)
       DO_UNINSTALL=true
       ;;
     *)
-      echo "用法：$0 [--user] [--autostart-t3 | --autostart-tray | --disable-autostart] [--bind-t3 | --no-bind-t3] [--uninstall]" >&2
+      echo "用法：$0 [--user] [--autostart-t3 | --autostart-tray | --disable-autostart] [--bind-t3 | --no-bind-t3] [--no-launch] [--uninstall]" >&2
       exit 1
       ;;
   esac
@@ -143,10 +147,12 @@ else
   echo "[已关闭联动启动] 已移除 $WATCH_PLIST_PATH"
 fi
 
-if [[ "$AUTOSTART_MODE" == "t3" ]]; then
-  open "$TARGET_APP" --args --launch
-  echo "[已启动] T3CodeTray 与 T3 Code"
-else
-  open "$TARGET_APP"
-  echo "[已启动] T3CodeTray 菜单栏图标"
+if [[ "$DO_LAUNCH" == true ]]; then
+  if [[ "$AUTOSTART_MODE" == "t3" ]]; then
+    open "$TARGET_APP" --args --launch
+    echo "[已启动] T3CodeTray 与 T3 Code"
+  else
+    open "$TARGET_APP"
+    echo "[已启动] T3CodeTray 菜单栏图标"
+  fi
 fi
