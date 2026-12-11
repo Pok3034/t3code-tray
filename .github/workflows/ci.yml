@@ -18,6 +18,30 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File windows\tests\verify.ps1
 
+      - name: Verify install.ps1 is BOM-free ASCII and works under iex
+        shell: powershell
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("install.ps1")
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw "install.ps1 must not contain a UTF-8 BOM (breaks irm | iex in Windows PowerShell 5.1)"
+          }
+          $nonAscii = $bytes | Where-Object { $_ -gt 0x7F }
+          if ($nonAscii.Count -gt 0) {
+            throw "install.ps1 must stay pure ASCII so both irm | iex and local -File work under CP936/UTF-8"
+          }
+          $raw = [System.Text.Encoding]::UTF8.GetString($bytes)
+          $tokens = $null
+          $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            throw ("install.ps1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; "))
+          }
+          $tmpIexDir = Join-Path $env:TEMP "t3code_tray_ci_iex"
+          & ([scriptblock]::Create($raw)) -SourceDir (Get-Location).Path -InstallDir $tmpIexDir -NoAutoStart -NoBindShortcut -NoLaunch
+          if (-not (Test-Path (Join-Path $tmpIexDir "T3CodeTray.exe"))) { throw "iex/scriptblock install did not produce T3CodeTray.exe" }
+          & ([scriptblock]::Create($raw)) -InstallDir $tmpIexDir -Uninstall
+          if (Test-Path (Join-Path $tmpIexDir "T3CodeTray.exe")) { throw "iex/scriptblock uninstall did not remove T3CodeTray.exe" }
+
       - name: Test Windows one-line installer offline install and uninstall
         shell: powershell
         run: |
