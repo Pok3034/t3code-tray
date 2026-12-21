@@ -17,12 +17,28 @@ struct T3InspectorTests {
     }
 
     static func main() {
-        // 1. Valid runtime JSON with alive PID
-        let validJson = #"{"version":1,"pid":1234,"port":3773,"origin":"http://127.0.0.1:3773","serverVersion":"0.1.14"}"#
+        // 1. Valid 0.1.17 runtime JSON with alive PID, serverVersion & connectTunnel
+        let validJson = #"{"version":1,"pid":1234,"port":3773,"origin":"http://127.0.0.1:3773","serverVersion":"0.1.17","connectTunnel":{"pid":5678,"hostname":"example.invalid","unreachable":false}}"#
         let aliveSnap = T3Inspector.parseRuntimeJson(validJson) { $0 == 1234 }
         assertCheck(
-            aliveSnap.isRunning && aliveSnap.pid == 1234 && aliveSnap.port == 3773 && aliveSnap.origin == "http://127.0.0.1:3773",
-            "Valid runtime JSON with alive PID"
+            aliveSnap.isRunning && aliveSnap.pid == 1234 && aliveSnap.port == 3773
+                && aliveSnap.origin == "http://127.0.0.1:3773" && aliveSnap.serverVersion == "0.1.17"
+                && aliveSnap.connectEnabled && !aliveSnap.connectUnreachable,
+            "Valid 0.1.17 runtime JSON with alive PID, version and connectTunnel"
+        )
+
+        let unreachJson = #"{"pid":1234,"port":3773,"origin":"http://127.0.0.1:3773","serverVersion":"vv0.1.17\n","connectTunnel":{"unreachable":true}}"#
+        let unreachSnap = T3Inspector.parseRuntimeJson(unreachJson) { _ in true }
+        assertCheck(
+            unreachSnap.serverVersion == "0.1.17" && unreachSnap.connectEnabled && unreachSnap.connectUnreachable,
+            "Sanitizes serverVersion and parses connectTunnel.unreachable=true"
+        )
+
+        let badTypesJson = #"{"pid":1234,"port":3773,"serverVersion":999,"connectTunnel":"bad"}"#
+        let badTypesSnap = T3Inspector.parseRuntimeJson(badTypesJson) { _ in true }
+        assertCheck(
+            badTypesSnap.serverVersion == nil && !badTypesSnap.connectEnabled && !badTypesSnap.connectUnreachable,
+            "Rejects non-string serverVersion and non-object connectTunnel"
         )
 
         // 2. Counterexample: dead PID
@@ -42,7 +58,7 @@ struct T3InspectorTests {
         assertCheck(!T3Inspector.isSafeHttpUrl("javascript:alert(1)"), "Rejects javascript: URL")
         assertCheck(T3Inspector.isSafeHttpUrl("https://example.com:3773"), "Accepts https URL")
 
-        // 5. Launch argument & app name matching (including counterexamples)
+        // 5. Launch argument, app name & main desktop app matching (excluding Electron Helpers)
         assertCheck(T3Inspector.hasLaunchArgument(["--launch"]), "Detects --launch argument")
         assertCheck(T3Inspector.hasLaunchArgument(["--foo", "-LAUNCH"]), "Detects case-insensitive -launch argument")
         assertCheck(!T3Inspector.hasLaunchArgument(["launch", "--other"]), "Rejects non-flag launch argument")
@@ -50,15 +66,83 @@ struct T3InspectorTests {
         assertCheck(T3Inspector.hasIfT3RunningArgument(["-IF-T3-RUNNING"]), "Detects case-insensitive -if-t3-running argument")
         assertCheck(!T3Inspector.hasIfT3RunningArgument(["--launch"]), "Does not confuse --launch with --if-t3-running")
         assertCheck(T3Inspector.isT3DesktopAppName("T3 Code (Beta)"), "Matches T3 Code (Beta) app name")
+        assertCheck(T3Inspector.isT3DesktopAppName("T3 Code (Nightly)"), "Matches T3 Code (Nightly) app name")
         assertCheck(T3Inspector.isT3DesktopAppName("T3 Code"), "Matches T3 Code app name")
+        assertCheck(!T3Inspector.isT3DesktopAppName("T3 Code (Beta) Helper (Renderer)"), "Rejects Electron Helper app name")
         assertCheck(!T3Inspector.isT3DesktopAppName("T3CodeTray"), "Does not confuse T3CodeTray with desktop app")
         assertCheck(!T3Inspector.isT3DesktopAppName("Safari"), "Rejects unrelated app name")
 
-        // 6. Tooltip text
-        assertCheck(T3Inspector.buildTooltipText(aliveSnap).contains("3773"), "Tooltip shows port when running")
-        assertCheck(T3Inspector.buildTooltipText(deadSnap).contains("未运行"), "Tooltip shows stopped state")
+        assertCheck(
+            T3Inspector.isT3MainDesktopApp(bundleId: "com.t3tools.t3code", localizedName: "T3 Code (Beta)", bundlePath: "/Applications/T3 Code (Beta).app"),
+            "Matches main T3 Code app bundle"
+        )
+        assertCheck(
+            !T3Inspector.isT3MainDesktopApp(bundleId: "com.t3tools.t3code.helper.Renderer", localizedName: "T3 Code (Beta) Helper (Renderer)", bundlePath: "/Applications/T3 Code (Beta).app/Contents/Frameworks/T3 Code (Beta) Helper (Renderer).app"),
+            "Rejects Electron Helper bundle ID and Frameworks path"
+        )
+        assertCheck(
+            !T3Inspector.isT3MainDesktopApp(bundleId: "com.t3codetray.app", localizedName: "T3CodeTray", bundlePath: "/Applications/T3CodeTray.app"),
+            "Rejects T3CodeTray bundle"
+        )
 
-        // 7. LaunchAgent plist generation, XML escaping, parsing & counterexamples
+        // 6. 4-state status menu title & tooltip text
+        let statusBoth = T3Inspector.buildStatusMenuTitle(aliveSnap, desktopRunning: true)
+        assertCheck(
+            statusBoth.contains("运行中") && statusBoth.contains("v0.1.17") && statusBoth.contains("3773") && statusBoth.contains("Connect 已启用"),
+            "Status title shows version, port and Connect for desktop+server"
+        )
+        assertCheck(
+            T3Inspector.buildStatusMenuTitle(unreachSnap, desktopRunning: true).contains("Connect 不可达"),
+            "Status title shows Connect unreachable"
+        )
+        assertCheck(
+            T3Inspector.buildStatusMenuTitle(deadSnap, desktopRunning: true).contains("桌面端运行中"),
+            "Status title handles remote/no-local-server desktop mode"
+        )
+        assertCheck(
+            T3Inspector.buildStatusMenuTitle(aliveSnap, desktopRunning: false).contains("本地服务运行中"),
+            "Status title handles headless server-only mode"
+        )
+        assertCheck(
+            T3Inspector.buildStatusMenuTitle(deadSnap, desktopRunning: false).contains("未运行"),
+            "Status title shows stopped state when both stopped"
+        )
+
+        assertCheck(T3Inspector.buildTooltipText(aliveSnap, desktopRunning: true).contains("3773"), "Tooltip shows port when running")
+        assertCheck(T3Inspector.buildTooltipText(deadSnap, desktopRunning: true).contains("无本地服务"), "Tooltip shows desktop-only remote mode")
+        assertCheck(T3Inspector.buildTooltipText(deadSnap, desktopRunning: false).contains("未运行"), "Tooltip shows stopped state")
+
+        // 7. Multi-channel resolveDesktopAppPath priority
+        let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("t3code_tray_macos_test_\(UUID().uuidString)")
+        let appsDir = (tempDir as NSString).appendingPathComponent("Applications")
+        let tempPlist = (tempDir as NSString).appendingPathComponent("com.t3codetray.agent.plist")
+        defer {
+            try? FileManager.default.removeItem(atPath: tempDir)
+        }
+
+        do {
+            try FileManager.default.createDirectory(atPath: appsDir, withIntermediateDirectories: true, attributes: nil)
+            let alphaApp = (appsDir as NSString).appendingPathComponent("T3 Code (Alpha).app")
+            let nightlyApp = (appsDir as NSString).appendingPathComponent("T3 Code (Nightly).app")
+            let betaApp = (appsDir as NSString).appendingPathComponent("T3 Code (Beta).app")
+            let stableApp = (appsDir as NSString).appendingPathComponent("T3 Code.app")
+            try FileManager.default.createDirectory(atPath: alphaApp, withIntermediateDirectories: true, attributes: nil)
+            assertCheck(T3Inspector.resolveDesktopAppPath(searchDirs: [appsDir]) == alphaApp, "Finds Alpha channel when only Alpha exists")
+            try FileManager.default.createDirectory(atPath: nightlyApp, withIntermediateDirectories: true, attributes: nil)
+            assertCheck(T3Inspector.resolveDesktopAppPath(searchDirs: [appsDir]) == nightlyApp, "Prefers Nightly over Alpha")
+            try FileManager.default.createDirectory(atPath: betaApp, withIntermediateDirectories: true, attributes: nil)
+            assertCheck(T3Inspector.resolveDesktopAppPath(searchDirs: [appsDir]) == betaApp, "Prefers Beta over Nightly")
+            try FileManager.default.createDirectory(atPath: stableApp, withIntermediateDirectories: true, attributes: nil)
+            assertCheck(T3Inspector.resolveDesktopAppPath(searchDirs: [appsDir]) == stableApp, "Prefers Stable over Beta")
+            assertCheck(
+                T3Inspector.resolveDesktopAppPath(runningAppPath: nightlyApp, searchDirs: [appsDir]) == nightlyApp,
+                "Prefers running app channel over disk fallback"
+            )
+        } catch {
+            assertCheck(false, "Multi-channel directory setup failed: \(error)")
+        }
+
+        // 8. LaunchAgent plist generation, XML escaping, custom T3CODE_HOME, parsing & counterexamples
         let exePath = "/Applications/T3CodeTray.app/Contents/MacOS/T3CodeTray"
         assertCheck(T3Inspector.buildLaunchAgentPlist(executablePath: exePath, mode: .disabled) == nil, "Disabled mode returns nil plist")
 
@@ -75,10 +159,11 @@ struct T3InspectorTests {
         )
 
         let specialExePath = "/Users/dev/A & B/T3CodeTray"
-        let escapedPlist = T3Inspector.buildLaunchAgentPlist(executablePath: specialExePath, mode: .trayAndT3Code)
+        let escapedPlist = T3Inspector.buildLaunchAgentPlist(executablePath: specialExePath, mode: .trayAndT3Code, customT3Home: "/Users/dev/T3 & Home")
         assertCheck(
-            T3Inspector.parseLaunchAgentPlist(escapedPlist, expectedExecutablePath: specialExePath) == .trayAndT3Code,
-            "XML-escapes special characters in LaunchAgent plist path"
+            T3Inspector.parseLaunchAgentPlist(escapedPlist, expectedExecutablePath: specialExePath) == .trayAndT3Code
+                && (escapedPlist?.contains("T3 &amp; Home") == true),
+            "XML-escapes special characters in LaunchAgent plist path and T3CODE_HOME"
         )
 
         assertCheck(
@@ -90,13 +175,7 @@ struct T3InspectorTests {
             "Handles malformed plist safely"
         )
 
-        // 8. Isolated file system roundtrip for setAutoStartMode / getAutoStartMode
-        let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("t3code_tray_macos_test_\(UUID().uuidString)")
-        let tempPlist = (tempDir as NSString).appendingPathComponent("com.t3codetray.agent.plist")
-        defer {
-            try? FileManager.default.removeItem(atPath: tempDir)
-        }
-
+        // 9. Isolated file system roundtrip for setAutoStartMode / getAutoStartMode
         do {
             try T3Inspector.setAutoStartMode(executablePath: exePath, mode: .trayAndT3Code, plistPath: tempPlist)
             assertCheck(
@@ -117,12 +196,13 @@ struct T3InspectorTests {
             assertCheck(false, "Auto-start plist roundtrip threw unexpected error: \(error)")
         }
 
-        // 9. WatchAgent plist generation, parsing, file roundtrip & counterexamples
+        // 10. WatchAgent plist generation, parsing, file roundtrip & counterexamples
         let runtimeJson = "/Users/example/.t3/userdata/server-runtime.json"
-        let watchPlistText = T3Inspector.buildWatchAgentPlist(executablePath: exePath, runtimeJsonPath: runtimeJson)
+        let watchPlistText = T3Inspector.buildWatchAgentPlist(executablePath: exePath, runtimeJsonPath: runtimeJson, customT3Home: "/Users/example/T3 & Custom")
         assertCheck(
-            T3Inspector.isWatchAgentPlistConfigured(watchPlistText, expectedExecutablePath: exePath, expectedRuntimeJsonPath: runtimeJson),
-            "Builds and parses WatchAgent plist"
+            T3Inspector.isWatchAgentPlistConfigured(watchPlistText, expectedExecutablePath: exePath, expectedRuntimeJsonPath: runtimeJson)
+                && (watchPlistText?.contains("T3 &amp; Custom") == true),
+            "Builds and parses WatchAgent plist with escaped custom T3CODE_HOME"
         )
         assertCheck(
             T3Inspector.buildWatchAgentPlist(executablePath: "", runtimeJsonPath: runtimeJson) == nil,

@@ -5,6 +5,7 @@ REPO="Pok3034/t3code-tray"
 REF="main"
 SOURCE_DIR=""
 INSTALL_USER=false
+USER_FLAG_EXPLICIT=false
 AUTOSTART_ARG="--autostart-t3"
 BIND_ARG="--bind-t3"
 NO_LAUNCH=false
@@ -26,6 +27,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --user)
       INSTALL_USER=true
+      USER_FLAG_EXPLICIT=true
       shift
       ;;
     --no-autostart)
@@ -72,15 +74,66 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+plist_targets_bin() {
+  local plist="$1"
+  local target_bin="$2"
+  if [[ ! -f "$plist" ]]; then
+    return 1
+  fi
+  local first_arg
+  first_arg="$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" 2>/dev/null || true)"
+  [[ "$first_arg" == "$target_bin" ]]
+}
+
+stop_owned_tray_process() {
+  local target_bin="$1"
+  local uid
+  uid="$(id -u)"
+  local line pid cmd killed_any=false
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    pid="${line%% *}"
+    cmd="${line#* }"
+    cmd="${cmd#"${cmd%%[![:space:]]*}"}"
+    if [[ "$cmd" == "$target_bin" || "$cmd" == "$target_bin -"* ]]; then
+      kill "$pid" >/dev/null 2>&1 || true
+      killed_any=true
+    fi
+  done < <(ps -u "$uid" -o pid=,args= 2>/dev/null | sed 's/^[[:space:]]*//')
+  if [[ "$killed_any" == true ]]; then
+    sleep 0.3
+  fi
+}
+
+uninstall_target_dir() {
+  local target_dir="$1"
+  local target_app="$target_dir/T3CodeTray.app"
+  local target_bin="$target_app/Contents/MacOS/T3CodeTray"
+  local plist_dir="$HOME/Library/LaunchAgents"
+  local gui_domain="gui/$(id -u)"
+
+  if plist_targets_bin "$plist_dir/com.t3codetray.agent.plist" "$target_bin"; then
+    launchctl bootout "$gui_domain" "$plist_dir/com.t3codetray.agent.plist" >/dev/null 2>&1 || true
+    rm -f "$plist_dir/com.t3codetray.agent.plist"
+  fi
+  if plist_targets_bin "$plist_dir/com.t3codetray.watch.plist" "$target_bin"; then
+    launchctl bootout "$gui_domain" "$plist_dir/com.t3codetray.watch.plist" >/dev/null 2>&1 || true
+    rm -f "$plist_dir/com.t3codetray.watch.plist"
+  fi
+
+  stop_owned_tray_process "$target_bin"
+  rm -rf "$target_app"
+}
+
 if [[ "$DO_UNINSTALL" == true ]]; then
-  PLIST_DIR="$HOME/Library/LaunchAgents"
-  GUI_DOMAIN="gui/$(id -u)"
-  launchctl bootout "$GUI_DOMAIN" "$PLIST_DIR/com.t3codetray.agent.plist" >/dev/null 2>&1 || true
-  launchctl bootout "$GUI_DOMAIN" "$PLIST_DIR/com.t3codetray.watch.plist" >/dev/null 2>&1 || true
-  rm -f "$PLIST_DIR/com.t3codetray.agent.plist" "$PLIST_DIR/com.t3codetray.watch.plist"
-  pkill -x T3CodeTray >/dev/null 2>&1 || true
-  rm -rf "/Applications/T3CodeTray.app" "$HOME/Applications/T3CodeTray.app"
-  echo "[T3CodeTray] 卸载完成，已移除应用、开机自启与联动启动配置。"
+  if [[ "$USER_FLAG_EXPLICIT" == true ]]; then
+    uninstall_target_dir "$HOME/Applications"
+    echo "[T3CodeTray] 卸载完成，已移除 $HOME/Applications/T3CodeTray.app 及归属配置。"
+  else
+    uninstall_target_dir "/Applications"
+    uninstall_target_dir "$HOME/Applications"
+    echo "[T3CodeTray] 卸载完成，已移除应用、开机自启与联动启动配置。"
+  fi
   exit 0
 fi
 

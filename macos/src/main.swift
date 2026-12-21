@@ -4,6 +4,21 @@ import Foundation
 
 private let activateNotificationName = Notification.Name("com.t3codetray.activate")
 
+private func findRunningT3MainApp() -> NSRunningApplication? {
+    for app in NSWorkspace.shared.runningApplications {
+        if app.isTerminated { continue }
+        if app.activationPolicy != .regular { continue }
+        if T3Inspector.isT3MainDesktopApp(
+            bundleId: app.bundleIdentifier,
+            localizedName: app.localizedName,
+            bundlePath: app.bundleURL?.path
+        ) {
+            return app
+        }
+    }
+    return nil
+}
+
 final class SingleInstanceLock {
     private var fileDescriptor: Int32 = -1
 
@@ -16,11 +31,16 @@ final class SingleInstanceLock {
         let lockPath = dir.appendingPathComponent("instance.lock").path
         let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         if fd < 0 {
-            return true
+            fputs("T3CodeTray warning: unable to open lock file at \(lockPath) (errno=\(errno))\n", stderr)
+            return false
         }
 
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
             close(fd)
+            if err != EWOULDBLOCK {
+                fputs("T3CodeTray warning: flock failed (errno=\(err))\n", stderr)
+            }
             return false
         }
 
@@ -57,8 +77,10 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var runningIcon: NSImage!
     private var stoppedIcon: NSImage!
+    private var currentIconSignature: String = ""
     private var currentSnapshot = RuntimeSnapshot()
     private var refreshInFlight = false
+    private let launchctlQueue = DispatchQueue(label: "com.t3codetray.launchctl")
 
     init(launchDesktopOnStart: Bool) {
         self.launchDesktopOnStart = launchDesktopOnStart
@@ -66,7 +88,9 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let desktopPath = T3Inspector.resolveDesktopAppPath()
+        let runningPath = findRunningT3MainApp()?.bundleURL?.path
+        let desktopPath = T3Inspector.resolveDesktopAppPath(runningAppPath: runningPath)
+        currentIconSignature = computeIconSignature(desktopAppPath: desktopPath)
         runningIcon = createMenuBarIcon(desktopAppPath: desktopPath, isRunning: true)
         stoppedIcon = createMenuBarIcon(desktopAppPath: desktopPath, isRunning: false)
 
@@ -80,9 +104,10 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
 
-        statusMenuItem = NSMenuItem(title: "服务端状态：检测中...", action: nil, keyEquivalent: "")
+        statusMenuItem = NSMenuItem(title: "状态：检测中...", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
 
         openAppMenuItem = NSMenuItem(title: "打开 / 唤起 T3 Code", action: #selector(onOpenDesktopApp), keyEquivalent: "")
@@ -90,6 +115,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         hideAppMenuItem = NSMenuItem(title: "隐藏 T3 Code", action: #selector(onHideDesktopApp), keyEquivalent: "")
         hideAppMenuItem.target = self
+        hideAppMenuItem.isEnabled = false
 
         openBrowserMenuItem = NSMenuItem(title: "在浏览器中打开", action: #selector(onOpenBrowser), keyEquivalent: "")
         openBrowserMenuItem.target = self
@@ -121,6 +147,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         quitT3MenuItem = NSMenuItem(title: "彻底退出 T3 Code", action: #selector(onQuitT3Code), keyEquivalent: "")
         quitT3MenuItem.target = self
+        quitT3MenuItem.isEnabled = false
 
         let exitMenuItem = NSMenuItem(title: "退出菜单栏图标（不关闭 T3 Code）", action: #selector(onExitTray), keyEquivalent: "")
         exitMenuItem.target = self
@@ -202,8 +229,9 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !refreshInFlight else { return }
         refreshInFlight = true
 
+        let runningAppPath = findRunningT3MainApp()?.bundleURL?.path
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let snap = T3Inspector.inspectCurrent()
+            let snap = T3Inspector.inspectCurrent(runningAppPath: runningAppPath)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.refreshInFlight = false
@@ -215,41 +243,43 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applySnapshot(_ snap: RuntimeSnapshot) {
         currentSnapshot = snap
 
-        if snap.isRunning {
-            let portText = snap.port > 0 ? "（端口 \(snap.port)）" : ""
-            statusMenuItem.title = "服务端状态：运行中\(portText)"
-        } else {
-            statusMenuItem.title = "服务端状态：未运行"
-        }
+        let desktopRunning = findRunningT3MainApp() != nil
+        let isActive = snap.isRunning || desktopRunning
 
+        refreshIconsIfNeeded(desktopAppPath: snap.desktopAppPath)
+
+        statusMenuItem.title = T3Inspector.buildStatusMenuTitle(snap, desktopRunning: desktopRunning)
         openBrowserMenuItem.isEnabled = snap.isRunning && T3Inspector.isSafeHttpUrl(snap.origin)
         if let button = statusItem.button {
-            button.image = snap.isRunning ? runningIcon : stoppedIcon
-            button.toolTip = T3Inspector.buildTooltipText(snap)
+            button.image = isActive ? runningIcon : stoppedIcon
+            button.toolTip = T3Inspector.buildTooltipText(snap, desktopRunning: desktopRunning)
         }
 
-        updateDesktopActionTitle()
+        updateDesktopActionTitle(desktopRunning: desktopRunning)
     }
 
-    private func findRunningT3App() -> NSRunningApplication? {
-        for app in NSWorkspace.shared.runningApplications {
-            if app.isTerminated { continue }
-            if let bundleId = app.bundleIdentifier?.lowercased(), bundleId.contains("t3code") && !bundleId.contains("tray") {
-                return app
-            }
-            if T3Inspector.isT3DesktopAppName(app.localizedName) {
-                return app
-            }
-            if let urlName = app.bundleURL?.deletingPathExtension().lastPathComponent,
-               T3Inspector.isT3DesktopAppName(urlName) {
-                return app
-            }
+    private func refreshIconsIfNeeded(desktopAppPath: String?) {
+        let sig = computeIconSignature(desktopAppPath: desktopAppPath)
+        guard sig != currentIconSignature else { return }
+        currentIconSignature = sig
+        runningIcon = createMenuBarIcon(desktopAppPath: desktopAppPath, isRunning: true)
+        stoppedIcon = createMenuBarIcon(desktopAppPath: desktopAppPath, isRunning: false)
+    }
+
+    private func computeIconSignature(desktopAppPath: String?) -> String {
+        guard let path = desktopAppPath, !path.isEmpty else {
+            return "fallback"
         }
-        return nil
+        let infoPlist = (path as NSString).appendingPathComponent("Contents/Info.plist")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: infoPlist),
+           let modDate = attrs[.modificationDate] as? Date {
+            return "\(path)|\(modDate.timeIntervalSince1970)"
+        }
+        return path
     }
 
-    private func updateDesktopActionTitle() {
-        let running = findRunningT3App() != nil
+    private func updateDesktopActionTitle(desktopRunning: Bool? = nil) {
+        let running = desktopRunning ?? (findRunningT3MainApp() != nil)
         hideAppMenuItem.isEnabled = running
         quitT3MenuItem.isEnabled = running
     }
@@ -259,14 +289,14 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func onHideDesktopApp() {
-        if let app = findRunningT3App() {
+        if let app = findRunningT3MainApp() {
             app.hide()
             updateDesktopActionTitle()
         }
     }
 
     private func showOrLaunchDesktopApp() {
-        let runningApp = findRunningT3App()
+        let runningApp = findRunningT3MainApp()
         if let app = runningApp, app.isHidden {
             app.unhide()
         }
@@ -321,13 +351,14 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func restoreHiddenT3IfAny() {
-        if let app = findRunningT3App(), app.isHidden {
+        if let app = findRunningT3MainApp(), app.isHidden {
             app.unhide()
         }
     }
 
     @objc private func onOpenBrowser() {
-        guard let origin = currentSnapshot.origin,
+        guard currentSnapshot.isRunning,
+              let origin = currentSnapshot.origin,
               T3Inspector.isSafeHttpUrl(origin),
               let url = URL(string: origin) else {
             showErrorAlert(title: "无法打开网页", message: "当前未检测到运行中的 T3 Code 本地地址。")
@@ -354,11 +385,22 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func onToggleLaunchWithT3() {
         let targetEnabled = (launchWithT3MenuItem.state != .on)
-        do {
-            try T3Inspector.setLaunchWithT3Enabled(executablePath: currentExecutablePath(), enabled: targetEnabled)
-            refreshAutoStartStates()
-        } catch {
-            showErrorAlert(title: "更新联动启动失败", message: error.localizedDescription)
+        let exePath = currentExecutablePath()
+        launchWithT3MenuItem.isEnabled = false
+        launchctlQueue.async { [weak self] in
+            do {
+                try T3Inspector.setLaunchWithT3Enabled(executablePath: exePath, enabled: targetEnabled)
+                DispatchQueue.main.async {
+                    self?.launchWithT3MenuItem.isEnabled = true
+                    self?.refreshAutoStartStates()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self?.launchWithT3MenuItem.isEnabled = true
+                    self?.refreshAutoStartStates()
+                    self?.showErrorAlert(title: "更新联动启动失败", message: error.localizedDescription)
+                }
+            }
         }
     }
 
@@ -382,7 +424,7 @@ final class TrayAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func onQuitT3Code() {
-        if let app = findRunningT3App() {
+        if let app = findRunningT3MainApp() {
             app.terminate()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 self?.triggerRefresh()
@@ -458,7 +500,7 @@ let cliArgs = Array(CommandLine.arguments.dropFirst())
 let launchRequested = T3Inspector.hasLaunchArgument(cliArgs)
 let onlyIfT3Running = T3Inspector.hasIfT3RunningArgument(cliArgs)
 
-if onlyIfT3Running && !T3Inspector.inspectCurrent().isRunning {
+if onlyIfT3Running && !T3Inspector.inspectCurrent().isRunning && findRunningT3MainApp() == nil {
     exit(0)
 }
 

@@ -13,6 +13,8 @@ public struct RuntimeSnapshot: Equatable {
     public var port: Int = 0
     public var origin: String? = nil
     public var serverVersion: String? = nil
+    public var connectEnabled: Bool = false
+    public var connectUnreachable: Bool = false
     public var desktopAppPath: String? = nil
     public var errorMessage: String? = nil
 
@@ -24,6 +26,13 @@ public enum T3Inspector {
     public static let launchAgentFileName = "com.t3codetray.agent.plist"
     public static let watchAgentLabel = "com.t3codetray.watch"
     public static let watchAgentFileName = "com.t3codetray.watch.plist"
+
+    private static let preferredAppNames = [
+        "T3 Code.app",
+        "T3 Code (Beta).app",
+        "T3 Code (Nightly).app",
+        "T3 Code (Alpha).app"
+    ]
 
     public static func resolveT3Home(
         env: [String: String] = ProcessInfo.processInfo.environment,
@@ -54,17 +63,24 @@ public enum T3Inspector {
     }
 
     public static func resolveDesktopAppPath(
+        runningAppPath: String? = nil,
         searchDirs: [String]? = nil,
         fileManager: FileManager = .default
     ) -> String? {
+        if let running = runningAppPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !running.isEmpty,
+           fileManager.fileExists(atPath: running),
+           isT3MainDesktopApp(bundleId: nil, localizedName: nil, bundlePath: running) {
+            return running
+        }
+
         let dirs = searchDirs ?? [
             "/Applications",
             (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
         ]
 
-        let preferredNames = ["T3 Code (Beta).app", "T3 Code.app"]
-        for dir in dirs {
-            for name in preferredNames {
+        for name in preferredAppNames {
+            for dir in dirs {
                 let candidate = (dir as NSString).appendingPathComponent(name)
                 if fileManager.fileExists(atPath: candidate) {
                     return candidate
@@ -78,7 +94,7 @@ public enum T3Inspector {
             }
             for item in items.sorted() {
                 let lower = item.lowercased()
-                if lower.hasPrefix("t3 code") && lower.hasSuffix(".app") {
+                if lower.hasPrefix("t3 code") && lower.hasSuffix(".app") && !lower.contains("helper") {
                     return (dir as NSString).appendingPathComponent(item)
                 }
             }
@@ -124,10 +140,64 @@ public enum T3Inspector {
               !trimmed.isEmpty else {
             return false
         }
-        if trimmed.caseInsensitiveCompare("T3CodeTray") == .orderedSame {
+        let lower = trimmed.lowercased()
+        if lower == "t3codetray" || lower.contains("helper") {
             return false
         }
-        return trimmed.lowercased().hasPrefix("t3 code")
+        return lower.hasPrefix("t3 code")
+    }
+
+    public static func isT3MainDesktopApp(bundleId: String?, localizedName: String?, bundlePath: String?) -> Bool {
+        if let path = bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            let lowerPath = path.lowercased()
+            if lowerPath.contains("/frameworks/") || lowerPath.contains("helper.app") || lowerPath.contains("helper (") {
+                return false
+            }
+            if lowerPath.contains("t3codetray") {
+                return false
+            }
+        }
+
+        if let bid = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !bid.isEmpty {
+            if bid.contains("tray") || bid.contains("helper") {
+                return false
+            }
+            if bid == "com.t3tools.t3code"
+                || bid.hasPrefix("com.t3tools.t3code.")
+                || bid == "com.pingdotgg.t3code"
+                || bid.hasPrefix("com.pingdotgg.t3code.") {
+                return true
+            }
+        }
+
+        if isT3DesktopAppName(localizedName) {
+            return true
+        }
+
+        if let path = bundlePath, !path.isEmpty {
+            let appName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            if isT3DesktopAppName(appName) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    public static func sanitizeServerVersion(_ raw: String?) -> String? {
+        guard let value = raw else { return nil }
+        let filteredScalars = value.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0)
+        }
+        var cleaned = String(String.UnicodeScalarView(filteredScalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count > 24 {
+            cleaned = String(cleaned.prefix(24))
+        }
+        return cleaned
     }
 
     public static func isProcessAlive(_ pid: Int) -> Bool {
@@ -160,13 +230,20 @@ public enum T3Inspector {
             let pid = readInt(dict, key: "pid")
             let port = readInt(dict, key: "port")
             let origin = readString(dict, key: "origin")
-            let serverVersion = readString(dict, key: "serverVersion")
+            let serverVersion = sanitizeServerVersion(readString(dict, key: "serverVersion"))
 
             snapshot.pid = pid
             snapshot.port = (port > 0 && port <= 65535) ? port : 0
             snapshot.origin = isSafeHttpUrl(origin) ? origin : nil
             snapshot.serverVersion = serverVersion
             snapshot.isRunning = pid > 0 && isPidAlive(pid)
+
+            if let tunnel = dict["connectTunnel"] as? [String: Any] {
+                snapshot.connectEnabled = true
+                if let unreachable = tunnel["unreachable"] as? Bool {
+                    snapshot.connectUnreachable = unreachable
+                }
+            }
         } catch {
             snapshot.errorMessage = error.localizedDescription
         }
@@ -174,16 +251,51 @@ public enum T3Inspector {
         return snapshot
     }
 
-    public static func inspectCurrent() -> RuntimeSnapshot {
+    public static func inspectCurrent(runningAppPath: String? = nil) -> RuntimeSnapshot {
         let t3Home = resolveT3Home()
         let runtimePath = resolveRuntimeJsonPath(t3Home: t3Home)
         let json = try? String(contentsOfFile: runtimePath, encoding: .utf8)
         var snapshot = parseRuntimeJson(json)
-        snapshot.desktopAppPath = resolveDesktopAppPath()
+        snapshot.desktopAppPath = resolveDesktopAppPath(runningAppPath: runningAppPath)
         return snapshot
     }
 
-    public static func buildTooltipText(_ snapshot: RuntimeSnapshot) -> String {
+    public static func buildStatusMenuTitle(_ snapshot: RuntimeSnapshot, desktopRunning: Bool = false) -> String {
+        if !snapshot.isRunning && !desktopRunning {
+            return "状态：未运行"
+        }
+
+        if !snapshot.isRunning && desktopRunning {
+            return "状态：桌面端运行中（无本地服务）"
+        }
+
+        var details: [String] = []
+        if let ver = snapshot.serverVersion, !ver.isEmpty {
+            details.append("v\(ver)")
+        }
+        if snapshot.port > 0 {
+            details.append("端口 \(snapshot.port)")
+        }
+        if snapshot.connectEnabled {
+            details.append(snapshot.connectUnreachable ? "Connect 不可达" : "Connect 已启用")
+        }
+
+        let prefix = desktopRunning ? "状态：运行中" : "状态：本地服务运行中"
+        if details.isEmpty {
+            return prefix
+        }
+        return "\(prefix)（\(details.joined(separator: "，"))）"
+    }
+
+    public static func buildTooltipText(_ snapshot: RuntimeSnapshot, desktopRunning: Bool = false) -> String {
+        if snapshot.isRunning && desktopRunning {
+            let verText = snapshot.serverVersion.map { " v\($0)" } ?? ""
+            let portText = snapshot.port > 0 ? " (:\(snapshot.port))" : ""
+            return "T3 Code\(verText): 运行中\(portText)｜左键打开，右键菜单"
+        }
+        if desktopRunning {
+            return "T3 Code: 桌面端运行中（无本地服务）｜左键打开，右键菜单"
+        }
         if snapshot.isRunning {
             let portText = snapshot.port > 0 ? " (:\(snapshot.port))" : ""
             return "T3 Code: 运行中\(portText)｜左键打开，右键菜单"
@@ -191,7 +303,11 @@ public enum T3Inspector {
         return "T3 Code: 未运行｜左键打开，右键菜单"
     }
 
-    public static func buildLaunchAgentPlist(executablePath: String, mode: AutoStartMode) -> String? {
+    public static func buildLaunchAgentPlist(
+        executablePath: String,
+        mode: AutoStartMode,
+        customT3Home: String? = nil
+    ) -> String? {
         guard mode != .disabled else {
             return nil
         }
@@ -210,6 +326,8 @@ public enum T3Inspector {
             .map { "        <string>\(xmlEscape($0))</string>" }
             .joined(separator: "\n")
 
+        let envBlock = buildEnvironmentVariablesXmlBlock(customT3Home: customT3Home)
+
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -220,7 +338,7 @@ public enum T3Inspector {
             <key>ProgramArguments</key>
             <array>
         \(argLines)
-            </array>
+            </array>\(envBlock)
             <key>RunAtLoad</key>
             <true/>
             <key>KeepAlive</key>
@@ -278,7 +396,8 @@ public enum T3Inspector {
             return
         }
 
-        guard let content = buildLaunchAgentPlist(executablePath: executablePath, mode: mode) else {
+        let customHome = ProcessInfo.processInfo.environment["T3CODE_HOME"]
+        guard let content = buildLaunchAgentPlist(executablePath: executablePath, mode: mode, customT3Home: customHome) else {
             throw NSError(
                 domain: "T3CodeTray",
                 code: 1,
@@ -291,12 +410,18 @@ public enum T3Inspector {
         try content.write(toFile: plistPath, atomically: true, encoding: .utf8)
     }
 
-    public static func buildWatchAgentPlist(executablePath: String, runtimeJsonPath: String) -> String? {
+    public static func buildWatchAgentPlist(
+        executablePath: String,
+        runtimeJsonPath: String,
+        customT3Home: String? = nil
+    ) -> String? {
         let exeTrimmed = executablePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let watchTrimmed = runtimeJsonPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !exeTrimmed.isEmpty && !watchTrimmed.isEmpty else {
             return nil
         }
+
+        let envBlock = buildEnvironmentVariablesXmlBlock(customT3Home: customT3Home)
 
         return """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -311,7 +436,7 @@ public enum T3Inspector {
             <array>
                 <string>\(xmlEscape(exeTrimmed))</string>
                 <string>--if-t3-running</string>
-            </array>
+            </array>\(envBlock)
             <key>WatchPaths</key>
             <array>
                 <string>\(xmlEscape(watchTrimmed))</string>
@@ -379,7 +504,7 @@ public enum T3Inspector {
     ) throws {
         if !enabled {
             if runLaunchctl {
-                runLaunchctlCommand(["bootout", "gui/\(getuid())", plistPath])
+                _ = runLaunchctlCommand(["bootout", "gui/\(getuid())", plistPath])
             }
             if fileManager.fileExists(atPath: plistPath) {
                 try fileManager.removeItem(atPath: plistPath)
@@ -387,7 +512,12 @@ public enum T3Inspector {
             return
         }
 
-        guard let content = buildWatchAgentPlist(executablePath: executablePath, runtimeJsonPath: runtimeJsonPath) else {
+        let customHome = ProcessInfo.processInfo.environment["T3CODE_HOME"]
+        guard let content = buildWatchAgentPlist(
+            executablePath: executablePath,
+            runtimeJsonPath: runtimeJsonPath,
+            customT3Home: customHome
+        ) else {
             throw NSError(
                 domain: "T3CodeTray",
                 code: 2,
@@ -397,22 +527,63 @@ public enum T3Inspector {
 
         let dir = (plistPath as NSString).deletingLastPathComponent
         try fileManager.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: nil)
+        let previousContent = try? String(contentsOfFile: plistPath, encoding: .utf8)
         try content.write(toFile: plistPath, atomically: true, encoding: .utf8)
 
         if runLaunchctl {
-            runLaunchctlCommand(["bootout", "gui/\(getuid())", plistPath])
-            runLaunchctlCommand(["bootstrap", "gui/\(getuid())", plistPath])
+            _ = runLaunchctlCommand(["bootout", "gui/\(getuid())", plistPath])
+            let result = runLaunchctlCommand(["bootstrap", "gui/\(getuid())", plistPath])
+            if result.exitCode != 0 {
+                // Roll back newly written plist (and reload previous agent if it existed) so UI never shows stale state
+                if let prev = previousContent {
+                    try? prev.write(toFile: plistPath, atomically: true, encoding: .utf8)
+                    _ = runLaunchctlCommand(["bootstrap", "gui/\(getuid())", plistPath])
+                } else {
+                    try? fileManager.removeItem(atPath: plistPath)
+                }
+                let detail = result.stderr.isEmpty ? "exit code \(result.exitCode)" : result.stderr
+                throw NSError(
+                    domain: "T3CodeTray",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "launchctl 加载联动配置失败：\(detail)"]
+                )
+            }
         }
     }
 
-    private static func runLaunchctlCommand(_ arguments: [String]) {
+    private static func buildEnvironmentVariablesXmlBlock(customT3Home: String?) -> String {
+        guard let home = customT3Home?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !home.isEmpty else {
+            return ""
+        }
+        return """
+
+            <key>EnvironmentVariables</key>
+            <dict>
+                <key>T3CODE_HOME</key>
+                <string>\(xmlEscape(home))</string>
+            </dict>
+        """
+    }
+
+    private static func runLaunchctlCommand(_ arguments: [String]) -> (exitCode: Int32, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         proc.arguments = arguments
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
-        try? proc.run()
-        proc.waitUntilExit()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+        do {
+            try proc.run()
+            _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (proc.terminationStatus, errText)
+        } catch {
+            return (-1, error.localizedDescription)
+        }
     }
 
     private static func normalizePath(_ path: String) -> String {

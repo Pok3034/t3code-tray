@@ -28,56 +28,120 @@ function Stop-InstalledTrayProcess([string]$targetExePath) {
     Get-Process -Name "T3CodeTray" -ErrorAction SilentlyContinue | ForEach-Object {
         $procPath = $null
         try { $procPath = $_.Path } catch {}
-        if ([string]::IsNullOrWhiteSpace($procPath) -or [string]::Equals([System.IO.Path]::GetFullPath($procPath), $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        if (-not [string]::IsNullOrWhiteSpace($procPath)) {
+            try {
+                if ([string]::Equals([System.IO.Path]::GetFullPath($procPath), $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            catch {}
         }
     }
     Start-Sleep -Milliseconds 300
+}
+
+function Find-OwnedDefaultShortcuts([string]$targetFull) {
+    $ws = New-Object -ComObject WScript.Shell
+    $dirs = @(
+        [Environment]::GetFolderPath("Desktop"),
+        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+        (Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+    )
+    $owned = New-Object System.Collections.Generic.List[string]
+    foreach ($d in $dirs) {
+        if (-not [string]::IsNullOrWhiteSpace($d) -and (Test-Path $d)) {
+            Get-ChildItem -Path $d -Recurse -Filter "T3 Code*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $sc = $ws.CreateShortcut($_.FullName)
+                    if (-not [string]::IsNullOrWhiteSpace($sc.TargetPath)) {
+                        if ([string]::Equals([System.IO.Path]::GetFullPath($sc.TargetPath), $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            if (-not $owned.Contains($_.FullName)) { $owned.Add($_.FullName) }
+                        }
+                    }
+                }
+                catch {}
+            }
+        }
+    }
+    return $owned.ToArray()
+}
+
+function Restore-OwnedShortcutsAtomic([string]$targetExePath, [string]$bindScriptPath, [string]$backupFilePath) {
+    $installedFull = [System.IO.Path]::GetFullPath($targetExePath)
+    if (-not (Test-Path $bindScriptPath)) {
+        $orphans = Find-OwnedDefaultShortcuts $installedFull
+        if ($orphans.Count -gt 0) {
+            throw ("Cannot restore owned shortcuts because bind-shortcut.ps1 is missing: " + ($orphans -join "; "))
+        }
+        return
+    }
+
+    $bindText = Get-Content -Path $bindScriptPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($bindText -and $bindText.Contains("ExpectedTrayExePath")) {
+        # Scalar arguments only -> works reliably with -ExecutionPolicy Bypass under Restricted policy and PowerShell 5.1
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $bindScriptPath -Restore -ExpectedTrayExePath $installedFull -BackupPath $backupFilePath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to restore owned shortcuts (exit code: $LASTEXITCODE)"
+        }
+        return
+    }
+
+    # Legacy v0.4.x bind-shortcut.ps1 fallback: restore each owned shortcut individually (1 scalar path per call)
+    $owned = Find-OwnedDefaultShortcuts $installedFull
+    if ($owned.Count -eq 0) {
+        return
+    }
+    if (-not (Test-Path $backupFilePath)) {
+        throw ("Cannot restore owned shortcuts because backup file is missing: " + $backupFilePath)
+    }
+    foreach ($lnk in $owned) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $bindScriptPath -Restore -ShortcutPaths $lnk -BackupPath $backupFilePath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to restore owned shortcut via legacy script: $lnk (exit code: $LASTEXITCODE)"
+        }
+    }
+}
+
+function Remove-OwnedAutoStart([string]$targetExePath) {
+    if (-not (Test-Path $startupRegPath)) {
+        return
+    }
+    $existingRun = (Get-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue).$startupValueName
+    if ([string]::IsNullOrWhiteSpace($existingRun)) {
+        return
+    }
+    $targetFull = [System.IO.Path]::GetFullPath($targetExePath)
+    $configuredExe = $existingRun.Trim()
+    if ($configuredExe.StartsWith('"')) {
+        $endQuote = $configuredExe.IndexOf('"', 1)
+        if ($endQuote -gt 1) {
+            $configuredExe = $configuredExe.Substring(1, $endQuote - 1).Trim()
+        }
+    }
+    else {
+        $exeIdx = $configuredExe.IndexOf(".exe", [System.StringComparison]::OrdinalIgnoreCase)
+        if ($exeIdx -gt 0) {
+            $configuredExe = $configuredExe.Substring(0, $exeIdx + 4).Trim()
+        }
+    }
+    try {
+        if ([string]::Equals([System.IO.Path]::GetFullPath($configuredExe), $targetFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue
+            Write-Host "[T3CodeTray] Removed auto-start entry."
+        }
+    }
+    catch {}
 }
 
 if ($Uninstall) {
     Write-Host "[T3CodeTray] Uninstalling..."
     Stop-InstalledTrayProcess $installedExe
 
-    if (-not $NoBindShortcut -and (Test-Path $installedBindScript) -and (Test-Path $backupPath)) {
-        try {
-            $ws = New-Object -ComObject WScript.Shell
-            $installedFull = [System.IO.Path]::GetFullPath($installedExe)
-            $backupRaw = Get-Content -Path $backupPath -Raw -Encoding UTF8
-            $backupObj = if (-not [string]::IsNullOrWhiteSpace($backupRaw)) { $backupRaw | ConvertFrom-Json } else { $null }
-            $matchingShortcuts = New-Object System.Collections.Generic.List[string]
-            if ($null -ne $backupObj) {
-                foreach ($prop in $backupObj.PSObject.Properties) {
-                    $lnk = $prop.Name
-                    if (Test-Path $lnk) {
-                        $sc = $ws.CreateShortcut($lnk)
-                        if (-not [string]::IsNullOrWhiteSpace($sc.TargetPath)) {
-                            try {
-                                if ([string]::Equals([System.IO.Path]::GetFullPath($sc.TargetPath), $installedFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                    $matchingShortcuts.Add($lnk)
-                                }
-                            }
-                            catch {}
-                        }
-                    }
-                }
-            }
-            if ($matchingShortcuts.Count -gt 0) {
-                & powershell -NoProfile -ExecutionPolicy Bypass -File $installedBindScript -Restore -ShortcutPaths $matchingShortcuts.ToArray() -BackupPath $backupPath
-            }
-        }
-        catch {
-            Write-Warning "Shortcut restore notice: $($_.Exception.Message)"
-        }
+    if (-not $NoBindShortcut) {
+        Restore-OwnedShortcutsAtomic $installedExe $installedBindScript $backupPath
     }
 
-    if (Test-Path $startupRegPath) {
-        $existingRun = (Get-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue).$startupValueName
-        if ($existingRun -and $existingRun -like "*$installedExe*") {
-            Remove-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue
-            Write-Host "[T3CodeTray] Removed auto-start entry."
-        }
-    }
+    Remove-OwnedAutoStart $installedExe
 
     foreach ($item in @($installedExe, $installedBindScript, $installedUninstallScript)) {
         if (Test-Path $item) {
@@ -144,23 +208,34 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Stop-InstalledTrayProcess $installedExe
 
+    # Stage compilation to a temporary exe first so build failures never break an existing installation
+    $stagedExe = Join-Path $InstallDir ("T3CodeTray.staged." + [Guid]::NewGuid().ToString("N") + ".exe")
     Write-Host "[T3CodeTray] Compiling and installing to: $installedExe"
-    & $csc `
-        /nologo `
-        /target:winexe `
-        /optimize+ `
-        /utf8output `
-        /codepage:65001 `
-        /out:$installedExe `
-        /reference:System.Windows.Forms.dll `
-        /reference:System.Drawing.dll `
-        /reference:System.Web.Extensions.dll `
-        $sources
+    try {
+        & $csc `
+            /nologo `
+            /target:winexe `
+            /optimize+ `
+            /utf8output `
+            /codepage:65001 `
+            /out:$stagedExe `
+            /reference:System.Windows.Forms.dll `
+            /reference:System.Drawing.dll `
+            /reference:System.Web.Extensions.dll `
+            $sources
 
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installedExe)) {
-        throw "Failed to compile T3CodeTray.exe (exit code: $LASTEXITCODE)"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stagedExe)) {
+            throw "Failed to compile T3CodeTray.exe (exit code: $LASTEXITCODE)"
+        }
+
+        Stop-InstalledTrayProcess $installedExe
+        Move-Item -Path $stagedExe -Destination $installedExe -Force
+    }
+    finally {
+        if (Test-Path $stagedExe) {
+            Remove-Item -Path $stagedExe -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $sourceBindScript = Join-Path $winDir "scripts\bind-shortcut.ps1"
@@ -168,29 +243,107 @@ try {
         Copy-Item -Path $sourceBindScript -Destination $installedBindScript -Force
     }
 
-    $uninstallContent = @"
-`$ErrorActionPreference = "Stop"
-`$dir = Split-Path -Parent `$MyInvocation.MyCommand.Path
-`$exe = Join-Path `$dir "T3CodeTray.exe"
-`$bind = Join-Path `$dir "bind-shortcut.ps1"
-`$backup = Join-Path `$env:LOCALAPPDATA "T3CodeTray\shortcut-backup.json"
-Get-Process -Name "T3CodeTray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    $uninstallContent = @'
+param(
+    [string]$BackupPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$exe = Join-Path $dir "T3CodeTray.exe"
+$exeFull = [System.IO.Path]::GetFullPath($exe)
+$bind = Join-Path $dir "bind-shortcut.ps1"
+$backup = if (-not [string]::IsNullOrWhiteSpace($BackupPath)) { $BackupPath } else { Join-Path $env:LOCALAPPDATA "T3CodeTray\shortcut-backup.json" }
+$startupRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$startupValueName = "T3CodeTray"
+
+Get-Process -Name "T3CodeTray" -ErrorAction SilentlyContinue | ForEach-Object {
+    $procPath = $null
+    try { $procPath = $_.Path } catch {}
+    if (-not [string]::IsNullOrWhiteSpace($procPath)) {
+        try {
+            if ([string]::Equals([System.IO.Path]::GetFullPath($procPath), $exeFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch {}
+    }
+}
 Start-Sleep -Milliseconds 300
-if ((Test-Path `$bind) -and (Test-Path `$backup)) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File `$bind -Restore -BackupPath `$backup
+
+if (Test-Path $bind) {
+    $bindText = Get-Content -Path $bind -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+    if ($bindText -and $bindText.Contains("ExpectedTrayExePath")) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $bind -Restore -ExpectedTrayExePath $exeFull -BackupPath $backup
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to restore owned shortcuts (exit code: $LASTEXITCODE)"
+        }
+    }
+    else {
+        throw "Incompatible bind-shortcut.ps1; aborting uninstall to protect shortcuts."
+    }
 }
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "T3CodeTray" -ErrorAction SilentlyContinue
-foreach (`$f in @(`$exe, `$bind, `$MyInvocation.MyCommand.Path)) {
-    if (Test-Path `$f) { Remove-Item -Path `$f -Force -ErrorAction SilentlyContinue }
+else {
+    $ws = New-Object -ComObject WScript.Shell
+    $dirs = @(
+        [Environment]::GetFolderPath("Desktop"),
+        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+        (Join-Path $env:APPDATA "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
+    )
+    foreach ($d in $dirs) {
+        if (-not [string]::IsNullOrWhiteSpace($d) -and (Test-Path $d)) {
+            Get-ChildItem -Path $d -Recurse -Filter "T3 Code*.lnk" -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    $sc = $ws.CreateShortcut($_.FullName)
+                    if (-not [string]::IsNullOrWhiteSpace($sc.TargetPath) -and [string]::Equals([System.IO.Path]::GetFullPath($sc.TargetPath), $exeFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Cannot uninstall: owned shortcut exists but bind-shortcut.ps1 is missing ($($_.FullName))."
+                    }
+                }
+                catch [System.Management.Automation.RuntimeException] { throw }
+                catch {}
+            }
+        }
+    }
 }
-Write-Host "[T3CodeTray] Uninstall complete and shortcuts restored."
-"@
+
+if (Test-Path $startupRegPath) {
+    $existingRun = (Get-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue).$startupValueName
+    if (-not [string]::IsNullOrWhiteSpace($existingRun)) {
+        $configuredExe = $existingRun.Trim()
+        if ($configuredExe.StartsWith('"')) {
+            $endQuote = $configuredExe.IndexOf('"', 1)
+            if ($endQuote -gt 1) { $configuredExe = $configuredExe.Substring(1, $endQuote - 1).Trim() }
+        }
+        else {
+            $exeIdx = $configuredExe.IndexOf(".exe", [System.StringComparison]::OrdinalIgnoreCase)
+            if ($exeIdx -gt 0) { $configuredExe = $configuredExe.Substring(0, $exeIdx + 4).Trim() }
+        }
+        try {
+            if ([string]::Equals([System.IO.Path]::GetFullPath($configuredExe), $exeFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-ItemProperty -Path $startupRegPath -Name $startupValueName -ErrorAction SilentlyContinue
+            }
+        }
+        catch {}
+    }
+}
+
+foreach ($f in @($exe, $bind, $MyInvocation.MyCommand.Path)) {
+    if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
+}
+if ((Test-Path $dir) -and ((Get-ChildItem -Path $dir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {
+    Remove-Item -Path $dir -Force -ErrorAction SilentlyContinue
+}
+Write-Host "[T3CodeTray] Uninstall complete and owned shortcuts restored."
+'@
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($installedUninstallScript, $uninstallContent, $utf8NoBom)
 
     if (-not $NoBindShortcut -and (Test-Path $installedBindScript)) {
         try {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File $installedBindScript -TrayExePath $installedExe
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $installedBindScript -TrayExePath $installedExe -BackupPath $backupPath
+            if ($LASTEXITCODE -ne 0) {
+                throw "bind-shortcut.ps1 exited with code $LASTEXITCODE"
+            }
         }
         catch {
             Write-Warning "Skipped binding T3 Code shortcuts (you can bind later from the tray menu): $($_.Exception.Message)"

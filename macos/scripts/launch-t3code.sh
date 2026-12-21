@@ -28,6 +28,11 @@ if [[ "$TRAY_ONLY" == true ]]; then
   open "$APP_BUNDLE"
   echo "[T3CodeTray] 已启动菜单栏图标：$APP_BUNDLE"
 else
-  open "$APP_BUNDLE" --args --launch
+  if pgrep -u "$(id -u)" -x T3CodeTray >/dev/null 2>&1; then
+    # Launch a brief secondary instance via open -n so --launch is delivered to the running instance via single-instance lock + DistributedNotificationCenter
+    open -n "$APP_BUNDLE" --args --launch
+  else
+    open "$APP_BUNDLE" --args --launch
+  fi
   echo "[T3CodeTray] 已一键启动菜单栏图标并唤起 T3 Code：$APP_BUNDLE"
 fi

@@ -34,19 +34,34 @@ swiftc \
 chmod +x "$OUT_BIN"
 
 ICON_KEY_BLOCK=""
-for candidate_app in \
-  "/Applications/T3 Code (Beta).app" \
-  "/Applications/T3 Code.app" \
-  "$HOME/Applications/T3 Code (Beta).app" \
-  "$HOME/Applications/T3 Code.app"; do
-  if [[ -d "$candidate_app/Contents/Resources" ]]; then
-    icns_file="$(find "$candidate_app/Contents/Resources" -maxdepth 1 -name '*.icns' | head -n 1 || true)"
-    if [[ -n "$icns_file" && -f "$icns_file" ]]; then
-      cp "$icns_file" "$RESOURCES_DIR/AppIcon.icns"
-      ICON_KEY_BLOCK=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
-      break
+for app_name in \
+  "T3 Code.app" \
+  "T3 Code (Beta).app" \
+  "T3 Code (Nightly).app" \
+  "T3 Code (Alpha).app"; do
+  for base_dir in "/Applications" "$HOME/Applications"; do
+    candidate_app="$base_dir/$app_name"
+    if [[ -d "$candidate_app/Contents/Resources" ]]; then
+      icns_file=""
+      declared_icon="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIconFile" "$candidate_app/Contents/Info.plist" 2>/dev/null || true)"
+      if [[ -n "$declared_icon" ]]; then
+        if [[ "$declared_icon" != *.icns ]]; then
+          declared_icon="${declared_icon}.icns"
+        fi
+        if [[ -f "$candidate_app/Contents/Resources/$declared_icon" ]]; then
+          icns_file="$candidate_app/Contents/Resources/$declared_icon"
+        fi
+      fi
+      if [[ -z "$icns_file" ]]; then
+        icns_file="$(find "$candidate_app/Contents/Resources" -maxdepth 1 -name '*.icns' | sort | head -n 1 || true)"
+      fi
+      if [[ -n "$icns_file" && -f "$icns_file" ]]; then
+        cp "$icns_file" "$RESOURCES_DIR/AppIcon.icns"
+        ICON_KEY_BLOCK=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
+        break 2
+      fi
     fi
-  fi
+  done
 done
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -69,9 +84,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.0</string>
+    <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>LSUIElement</key>

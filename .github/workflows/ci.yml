@@ -70,9 +70,9 @@ jobs:
       - name: Build and run macOS verification suite
         run: bash macos/tests/verify.sh
 
-      - name: Test macOS one-line installer offline install and uninstall
+      - name: Test macOS one-line installer offline install and user-scoped uninstall
         run: |
           bash install.sh --source-dir . --user --no-autostart --no-bind-t3 --no-launch
           test -x "$HOME/Applications/T3CodeTray.app/Contents/MacOS/T3CodeTray"
-          bash install.sh --uninstall
+          bash install.sh --user --uninstall
           test ! -e "$HOME/Applications/T3CodeTray.app"

@@ -10,6 +10,8 @@ namespace T3CodeTray
     {
         internal const uint GW_OWNER = 4;
         internal const uint GA_ROOT = 2;
+        internal const int GWL_STYLE = -16;
+        internal const int GWL_EXSTYLE = -20;
         internal const int SW_HIDE = 0;
         internal const int SW_SHOW = 5;
         internal const int SW_RESTORE = 9;
@@ -68,7 +70,13 @@ namespace T3CodeTray
         internal static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         internal static extern int GetWindowTextLength(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        internal static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -190,23 +198,34 @@ namespace T3CodeTray
         HiddenToTray
     }
 
+    internal sealed class TrackedWindow
+    {
+        public IntPtr Hwnd { get; set; }
+        public uint Pid { get; set; }
+        public long ProcessStartTimeUtcTicks { get; set; }
+    }
+
     internal sealed class T3WindowController
     {
-        private readonly List<IntPtr> hiddenHandles = new List<IntPtr>();
+        private readonly List<TrackedWindow> hiddenWindows = new List<TrackedWindow>();
+        private readonly List<TrackedWindow> knownMainWindows = new List<TrackedWindow>();
         private readonly Dictionary<uint, bool> pidCache = new Dictionary<uint, bool>();
         private DateTime pidCacheUpdatedUtc = DateTime.MinValue;
 
         public DesktopWindowState GetWindowState()
         {
-            PruneDeadHandles();
-            if (hiddenHandles.Count > 0)
+            PruneTrackedWindows();
+
+            List<IntPtr> visible = FindT3MainWindows(true);
+            if (visible.Count > 0)
             {
-                return DesktopWindowState.HiddenToTray;
+                RecordKnownMainWindows(visible);
+                return DesktopWindowState.Visible;
             }
 
-            if (FindT3MainWindows(true).Count > 0)
+            if (hiddenWindows.Count > 0)
             {
-                return DesktopWindowState.Visible;
+                return DesktopWindowState.HiddenToTray;
             }
 
             if (FindT3MainWindows(false).Count > 0)
@@ -217,6 +236,53 @@ namespace T3CodeTray
             return DesktopWindowState.NotRunning;
         }
 
+        public string TryGetRunningDesktopExePath()
+        {
+            PruneTrackedWindows();
+
+            HashSet<uint> candidatePids = new HashSet<uint>();
+            foreach (IntPtr hWnd in FindT3MainWindows(false))
+            {
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+                if (pid != 0)
+                {
+                    candidatePids.Add(pid);
+                }
+            }
+
+            foreach (TrackedWindow tw in hiddenWindows)
+            {
+                if (tw.Pid != 0)
+                {
+                    candidatePids.Add(tw.Pid);
+                }
+            }
+
+            foreach (uint pid in candidatePids)
+            {
+                try
+                {
+                    using (Process proc = Process.GetProcessById((int)pid))
+                    {
+                        if (!proc.HasExited && T3Inspector.IsT3DesktopProcessName(proc.ProcessName))
+                        {
+                            string path = proc.MainModule != null ? proc.MainModule.FileName : null;
+                            if (!string.IsNullOrWhiteSpace(path) && T3Inspector.IsT3DesktopExecutablePath(path))
+                            {
+                                return path;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return null;
+        }
+
         public bool IsT3MainWindowFast(IntPtr rootHwnd)
         {
             if (rootHwnd == IntPtr.Zero || !NativeMethods.IsWindow(rootHwnd))
@@ -224,14 +290,12 @@ namespace T3CodeTray
                 return false;
             }
 
-            if (NativeMethods.GetWindow(rootHwnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
+            if (IsKnownMainWindowHandle(rootHwnd))
             {
-                return false;
+                return true;
             }
 
-            StringBuilder cls = new StringBuilder(64);
-            NativeMethods.GetClassName(rootHwnd, cls, cls.Capacity);
-            if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.Ordinal))
+            if (!MatchesT3MainWindowCriteria(rootHwnd))
             {
                 return false;
             }
@@ -243,6 +307,361 @@ namespace T3CodeTray
                 return false;
             }
 
+            if (!IsCachedT3DesktopPid(pid))
+            {
+                return false;
+            }
+
+            RecordKnownMainWindow(rootHwnd, pid);
+            return true;
+        }
+
+        public bool HideWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd))
+            {
+                return false;
+            }
+
+            TrackedWindow tracked = CaptureTrackedWindow(hWnd);
+            if (tracked == null)
+            {
+                return false;
+            }
+
+            if (!ContainsTrackedHandle(hiddenWindows, hWnd))
+            {
+                hiddenWindows.Add(tracked);
+            }
+            if (!ContainsTrackedHandle(knownMainWindows, hWnd))
+            {
+                knownMainWindows.Add(tracked);
+            }
+
+            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_HIDE);
+            return true;
+        }
+
+        public bool HideWindows()
+        {
+            PruneTrackedWindows();
+            List<IntPtr> visible = FindT3MainWindows(true);
+            if (visible.Count == 0)
+            {
+                return false;
+            }
+
+            bool anyHidden = false;
+            foreach (IntPtr hWnd in visible)
+            {
+                if (HideWindow(hWnd))
+                {
+                    anyHidden = true;
+                }
+            }
+
+            return anyHidden;
+        }
+
+        public bool ShowAndActivateWindows()
+        {
+            PruneTrackedWindows();
+
+            List<TrackedWindow> targets = new List<TrackedWindow>();
+            if (hiddenWindows.Count > 0)
+            {
+                targets.AddRange(hiddenWindows);
+            }
+            else
+            {
+                List<IntPtr> found = FindT3MainWindows(true);
+                if (found.Count == 0)
+                {
+                    found = FindT3MainWindows(false);
+                }
+                foreach (IntPtr hWnd in found)
+                {
+                    TrackedWindow tw = CaptureTrackedWindow(hWnd);
+                    if (tw != null)
+                    {
+                        targets.Add(tw);
+                    }
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                return false;
+            }
+
+            IntPtr lastShown = IntPtr.Zero;
+            foreach (TrackedWindow tw in targets)
+            {
+                if (!IsTrackedWindowStillValid(tw))
+                {
+                    continue;
+                }
+
+                NativeMethods.ShowWindow(tw.Hwnd, NativeMethods.SW_SHOW);
+                if (NativeMethods.IsIconic(tw.Hwnd))
+                {
+                    NativeMethods.ShowWindow(tw.Hwnd, NativeMethods.SW_RESTORE);
+                }
+                lastShown = tw.Hwnd;
+            }
+
+            PruneTrackedWindows();
+
+            if (lastShown != IntPtr.Zero)
+            {
+                NativeMethods.SetForegroundWindow(lastShown);
+                return true;
+            }
+
+            return false;
+        }
+
+        public bool CloseAllT3Windows()
+        {
+            PruneTrackedWindows();
+            List<TrackedWindow> targets = new List<TrackedWindow>();
+            HashSet<IntPtr> seen = new HashSet<IntPtr>();
+
+            foreach (TrackedWindow tw in hiddenWindows)
+            {
+                if (IsTrackedWindowStillValid(tw) && seen.Add(tw.Hwnd))
+                {
+                    targets.Add(tw);
+                }
+            }
+
+            foreach (IntPtr hWnd in FindT3MainWindows(false))
+            {
+                if (seen.Add(hWnd))
+                {
+                    TrackedWindow tw = CaptureTrackedWindow(hWnd);
+                    if (tw != null)
+                    {
+                        targets.Add(tw);
+                    }
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                return false;
+            }
+
+            // Keep hiddenWindows intact until PruneTrackedWindows confirms windows actually closed;
+            // if a window refuses WM_CLOSE and tray exits, RestoreHiddenWindowsIfAny can still recover it.
+            bool anyPosted = false;
+            foreach (TrackedWindow tw in targets)
+            {
+                if (IsTrackedWindowStillValid(tw))
+                {
+                    if (NativeMethods.PostMessage(tw.Hwnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
+                    {
+                        anyPosted = true;
+                    }
+                }
+            }
+
+            return anyPosted;
+        }
+
+        public void RestoreHiddenWindowsIfAny()
+        {
+            PruneTrackedWindows();
+            foreach (TrackedWindow tw in hiddenWindows)
+            {
+                if (IsTrackedWindowStillValid(tw))
+                {
+                    NativeMethods.ShowWindow(tw.Hwnd, NativeMethods.SW_SHOW);
+                }
+            }
+            hiddenWindows.Clear();
+        }
+
+        private void PruneTrackedWindows()
+        {
+            for (int i = hiddenWindows.Count - 1; i >= 0; i--)
+            {
+                TrackedWindow tw = hiddenWindows[i];
+                if (!IsTrackedWindowStillValid(tw) || NativeMethods.IsWindowVisible(tw.Hwnd))
+                {
+                    hiddenWindows.RemoveAt(i);
+                }
+            }
+
+            for (int i = knownMainWindows.Count - 1; i >= 0; i--)
+            {
+                if (!IsTrackedWindowStillValid(knownMainWindows[i]))
+                {
+                    knownMainWindows.RemoveAt(i);
+                }
+            }
+        }
+
+        private bool IsKnownMainWindowHandle(IntPtr hWnd)
+        {
+            for (int i = knownMainWindows.Count - 1; i >= 0; i--)
+            {
+                TrackedWindow tw = knownMainWindows[i];
+                if (tw.Hwnd == hWnd)
+                {
+                    if (IsTrackedWindowStillValid(tw))
+                    {
+                        return true;
+                    }
+                    knownMainWindows.RemoveAt(i);
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private void RecordKnownMainWindows(List<IntPtr> handles)
+        {
+            foreach (IntPtr hWnd in handles)
+            {
+                if (!ContainsTrackedHandle(knownMainWindows, hWnd))
+                {
+                    TrackedWindow tw = CaptureTrackedWindow(hWnd);
+                    if (tw != null)
+                    {
+                        knownMainWindows.Add(tw);
+                    }
+                }
+            }
+        }
+
+        private void RecordKnownMainWindow(IntPtr hWnd, uint pid)
+        {
+            if (ContainsTrackedHandle(knownMainWindows, hWnd))
+            {
+                return;
+            }
+
+            long startTicks = TryGetProcessStartTimeUtcTicks(pid);
+            knownMainWindows.Add(new TrackedWindow
+            {
+                Hwnd = hWnd,
+                Pid = pid,
+                ProcessStartTimeUtcTicks = startTicks
+            });
+        }
+
+        private static bool ContainsTrackedHandle(List<TrackedWindow> list, IntPtr hWnd)
+        {
+            foreach (TrackedWindow tw in list)
+            {
+                if (tw.Hwnd == hWnd)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static TrackedWindow CaptureTrackedWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd))
+            {
+                return null;
+            }
+
+            uint pid;
+            NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == 0 || !CheckPidIsT3Desktop(pid))
+            {
+                return null;
+            }
+
+            return new TrackedWindow
+            {
+                Hwnd = hWnd,
+                Pid = pid,
+                ProcessStartTimeUtcTicks = TryGetProcessStartTimeUtcTicks(pid)
+            };
+        }
+
+        private static bool IsTrackedWindowStillValid(TrackedWindow tw)
+        {
+            if (tw == null || tw.Hwnd == IntPtr.Zero || !NativeMethods.IsWindow(tw.Hwnd))
+            {
+                return false;
+            }
+
+            // Defend against intra-process HWND reuse by verifying window class & top-level unowned status
+            if (NativeMethods.GetWindow(tw.Hwnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
+            {
+                return false;
+            }
+
+            StringBuilder cls = new StringBuilder(64);
+            NativeMethods.GetClassName(tw.Hwnd, cls, cls.Capacity);
+            if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            uint currentPid;
+            NativeMethods.GetWindowThreadProcessId(tw.Hwnd, out currentPid);
+            if (currentPid == 0 || currentPid != tw.Pid)
+            {
+                return false;
+            }
+
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)currentPid))
+                {
+                    if (proc.HasExited || !T3Inspector.IsT3DesktopProcessName(proc.ProcessName))
+                    {
+                        return false;
+                    }
+
+                    if (tw.ProcessStartTimeUtcTicks > 0)
+                    {
+                        try
+                        {
+                            long currentStart = proc.StartTime.ToUniversalTime().Ticks;
+                            if (currentStart != tw.ProcessStartTimeUtcTicks)
+                            {
+                                return false;
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static long TryGetProcessStartTimeUtcTicks(uint pid)
+        {
+            try
+            {
+                using (Process proc = Process.GetProcessById((int)pid))
+                {
+                    return proc.StartTime.ToUniversalTime().Ticks;
+                }
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private bool IsCachedT3DesktopPid(uint pid)
+        {
             DateTime now = DateTime.UtcNow;
             if ((now - pidCacheUpdatedUtc).TotalSeconds > 15)
             {
@@ -261,145 +680,31 @@ namespace T3CodeTray
             return isT3;
         }
 
-        public bool HideWindow(IntPtr hWnd)
+        private static bool MatchesT3MainWindowCriteria(IntPtr hWnd)
         {
-            if (hWnd == IntPtr.Zero || !NativeMethods.IsWindow(hWnd))
+            bool hasOwner = NativeMethods.GetWindow(hWnd, NativeMethods.GW_OWNER) != IntPtr.Zero;
+            if (hasOwner)
             {
                 return false;
             }
 
-            if (!hiddenHandles.Contains(hWnd))
-            {
-                hiddenHandles.Add(hWnd);
-            }
-            NativeMethods.ShowWindow(hWnd, NativeMethods.SW_HIDE);
-            return true;
-        }
+            StringBuilder cls = new StringBuilder(64);
+            NativeMethods.GetClassName(hWnd, cls, cls.Capacity);
+            string className = cls.ToString();
 
-        public bool HideWindows()
-        {
-            List<IntPtr> visible = FindT3MainWindows(true);
-            if (visible.Count == 0)
+            int titleLen = NativeMethods.GetWindowTextLength(hWnd);
+            if (titleLen <= 0)
             {
                 return false;
             }
 
-            foreach (IntPtr hWnd in visible)
-            {
-                HideWindow(hWnd);
-            }
+            StringBuilder titleSb = new StringBuilder(Math.Min(titleLen + 1, 256));
+            NativeMethods.GetWindowText(hWnd, titleSb, titleSb.Capacity);
 
-            return true;
-        }
+            int style = NativeMethods.GetWindowLong(hWnd, NativeMethods.GWL_STYLE);
+            int exStyle = NativeMethods.GetWindowLong(hWnd, NativeMethods.GWL_EXSTYLE);
 
-        public bool ShowAndActivateWindows()
-        {
-            PruneDeadHandles();
-
-            List<IntPtr> targets = new List<IntPtr>();
-            if (hiddenHandles.Count > 0)
-            {
-                targets.AddRange(hiddenHandles);
-                hiddenHandles.Clear();
-            }
-            else
-            {
-                targets = FindT3MainWindows(true);
-                if (targets.Count == 0)
-                {
-                    targets = FindT3MainWindows(false);
-                }
-            }
-
-            if (targets.Count == 0)
-            {
-                return false;
-            }
-
-            IntPtr lastShown = IntPtr.Zero;
-            foreach (IntPtr hWnd in targets)
-            {
-                if (!NativeMethods.IsWindow(hWnd))
-                {
-                    continue;
-                }
-
-                NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOW);
-                if (NativeMethods.IsIconic(hWnd))
-                {
-                    NativeMethods.ShowWindow(hWnd, NativeMethods.SW_RESTORE);
-                }
-                lastShown = hWnd;
-            }
-
-            if (lastShown != IntPtr.Zero)
-            {
-                NativeMethods.SetForegroundWindow(lastShown);
-                return true;
-            }
-
-            return false;
-        }
-
-        public bool CloseAllT3Windows()
-        {
-            PruneDeadHandles();
-            List<IntPtr> all = new List<IntPtr>();
-            foreach (IntPtr hWnd in hiddenHandles)
-            {
-                if (!all.Contains(hWnd))
-                {
-                    all.Add(hWnd);
-                }
-            }
-            hiddenHandles.Clear();
-
-            foreach (IntPtr hWnd in FindT3MainWindows(false))
-            {
-                if (!all.Contains(hWnd))
-                {
-                    all.Add(hWnd);
-                }
-            }
-
-            if (all.Count == 0)
-            {
-                return false;
-            }
-
-            foreach (IntPtr hWnd in all)
-            {
-                if (NativeMethods.IsWindow(hWnd))
-                {
-                    NativeMethods.PostMessage(hWnd, NativeMethods.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                }
-            }
-
-            return true;
-        }
-
-        public void RestoreHiddenWindowsIfAny()
-        {
-            PruneDeadHandles();
-            foreach (IntPtr hWnd in hiddenHandles)
-            {
-                if (NativeMethods.IsWindow(hWnd))
-                {
-                    NativeMethods.ShowWindow(hWnd, NativeMethods.SW_SHOW);
-                }
-            }
-            hiddenHandles.Clear();
-        }
-
-        private void PruneDeadHandles()
-        {
-            for (int i = hiddenHandles.Count - 1; i >= 0; i--)
-            {
-                if (!NativeMethods.IsWindow(hiddenHandles[i]))
-                {
-                    hiddenHandles.RemoveAt(i);
-                }
-            }
+            return T3Inspector.IsT3MainWindowCandidate(className, hasOwner, titleSb.ToString(), style, exStyle);
         }
 
         private static bool CheckPidIsT3Desktop(uint pid)
@@ -423,7 +728,7 @@ namespace T3CodeTray
             }
         }
 
-        private static List<IntPtr> FindT3MainWindows(bool visibleOnly)
+        private List<IntPtr> FindT3MainWindows(bool visibleOnly)
         {
             HashSet<uint> t3Pids = CollectT3DesktopPids();
             List<IntPtr> results = new List<IntPtr>();
@@ -446,24 +751,10 @@ namespace T3CodeTray
                     return true;
                 }
 
-                if (NativeMethods.GetWindow(hWnd, NativeMethods.GW_OWNER) != IntPtr.Zero)
+                if (IsKnownMainWindowHandle(hWnd) || MatchesT3MainWindowCriteria(hWnd))
                 {
-                    return true;
+                    results.Add(hWnd);
                 }
-
-                if (NativeMethods.GetWindowTextLength(hWnd) <= 0)
-                {
-                    return true;
-                }
-
-                StringBuilder cls = new StringBuilder(64);
-                NativeMethods.GetClassName(hWnd, cls, cls.Capacity);
-                if (!string.Equals(cls.ToString(), "Chrome_WidgetWin_1", StringComparison.Ordinal))
-                {
-                    return true;
-                }
-
-                results.Add(hWnd);
                 return true;
             }, IntPtr.Zero);
 
@@ -513,16 +804,17 @@ namespace T3CodeTray
         private bool disposed;
 
         public bool Enabled { get; set; }
+        public bool IsHookInstalled { get { return hookHandle != IntPtr.Zero; } }
 
         public CloseButtonInterceptor(T3WindowController controller, Action<IntPtr> onInterceptCloseCallback)
         {
             windowController = controller;
             onInterceptClose = onInterceptCloseCallback;
             hookProc = HookCallback;
-            Enabled = true;
 
             IntPtr moduleHandle = NativeMethods.GetModuleHandle(null);
             hookHandle = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, hookProc, moduleHandle, 0);
+            Enabled = hookHandle != IntPtr.Zero;
         }
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -604,7 +896,7 @@ namespace T3CodeTray
                     IntPtr.Zero,
                     packedPoint,
                     NativeMethods.SMTO_ABORTIFHUNG,
-                    50,
+                    30,
                     out hitResult);
 
                 int hitCode = sendOk != IntPtr.Zero ? hitResult.ToInt32() : 0;
@@ -617,7 +909,7 @@ namespace T3CodeTray
                         IntPtr.Zero,
                         packedPoint,
                         NativeMethods.SMTO_ABORTIFHUNG,
-                        50,
+                        30,
                         out childResult);
                     if (childOk != IntPtr.Zero)
                     {
